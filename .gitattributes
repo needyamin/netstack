@@ -1,0 +1,20 @@
+# ---------------------------------------------------------------------------
+# Spid3r source files (.mt / .matrix)
+#
+# GitHub's Linguist maps .mt to Wolfram Language (Mathematica) by default,
+# which is wrong for Spid3r. Spid3r is not yet a registered Linguist
+# language, so using `linguist-language=Spid3r` is ignored and GitHub falls
+# back to Wolfram.
+#
+# Map these files to the built-in `Text` language instead. `Text` is type
+# `prose` in Linguist, so it renders as plain text and is excluded from the
+# repository language bar. `-linguist-detectable` makes that exclusion
+# explicit. Source files remain visible in diffs (unlike
+# `linguist-generated` or `linguist-vendored`).
+#
+# If GitHub ever adds Spid3r to languages.yml, replace both lines with:
+#   *.mt    linguist-language=Spid3r
+#   *.matrix linguist-language=Spid3r
+# ---------------------------------------------------------------------------
+*.mt linguist-language=Text -linguist-detectable
+*.matrix linguist-language=Text -linguist-detectable
