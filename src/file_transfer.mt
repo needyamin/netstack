@@ -1369,3 +1369,129 @@ public fn mkdir(target: string, opts = null) {
         "duration_ms", now_ms() - t0
     ));
 }
+
+/// Rename or move a remote file or directory in place (PKG-NET1).
+///   rename("ftp://host.example.com/pub/old.txt", "/pub/new.txt")
+///   rename("sftp://user@host/uploads/old.zip", "/uploads/new.zip")
+/// FTP/FTPS sends QUOTE RNFR + RNTO; SFTP sends `rename <old> <new>`.
+/// Payload: op, engine, scheme, host, port, from, to, duration_ms.
+public fn rename(target: string, new_remote: string, opts = null) {
+    let t = parse_target(target);
+    if t.is_err() {
+        return t;
+    }
+    let tm = t.unwrap();
+    let o = norm_opts(opts);
+    let old_v = validate_remote_path(string(tm["path"]));
+    if old_v.is_err() {
+        return old_v;
+    }
+    let old_path = string(old_v.unwrap());
+    if old_path == "/" {
+        return err("Cannot rename root directory '/'");
+    }
+    let new_v = validate_remote_path(new_remote);
+    if new_v.is_err() {
+        return new_v;
+    }
+    let new_path = string(new_v.unwrap());
+    if new_path == "/" {
+        return err("Destination path cannot be root directory '/'");
+    }
+    if old_path.index_of("\"") >= 0 or new_path.index_of("\"") >= 0 {
+        return err("Remote rename paths must not contain double quotes");
+    }
+    if old_path == new_path {
+        return err("Rename source and destination paths are identical: " + old_path);
+    }
+    let base = op_base(tm, o, "rename");
+    if base.is_err() {
+        return base;
+    }
+    let t0 = now_ms();
+    let scheme = base.unwrap()["scheme"];
+    let host = base.unwrap()["host"];
+    let port = base.unwrap()["port"];
+    let creds = check_creds(tm, o).unwrap();
+    let user = creds["user"];
+    let password = creds["password"];
+
+    if scheme == "sftp" {
+        let pick = pick_sftp_engine(o);
+        if pick.is_err() {
+            return pick;
+        }
+        let engine = pick.unwrap()["engine"];
+        let bin = pick.unwrap()["bin"];
+        if engine == "curl" {
+            let uv = remote_url("sftp", host, port, "/");
+            if uv.is_err() {
+                return uv;
+            }
+            let argv = common_curl_args(o);
+            let aa = auth_args(user, password);
+            for a in aa {
+                argv.push(a);
+            }
+            let ka = sftp_key_args(o);
+            for a in ka {
+                argv.push(a);
+            }
+            argv.push("-Q");
+            argv.push("rename \"" + old_path + "\" \"" + new_path + "\"");
+            argv.push(uv.unwrap());
+            let r = run_curl(bin, argv, "sftp rename");
+            if r.is_err() {
+                return err("SFTP rename of '" + old_path + "' to '" + new_path + "' failed: " + string(r.unwrap_err()));
+            }
+            return ok(map(
+                "op", "rename", "engine", "curl", "scheme", scheme,
+                "host", host, "port", port, "from", old_path, "to", new_path,
+                "duration_ms", now_ms() - t0
+            ));
+        }
+        let sess = sftp_session(tm, o);
+        if sess.is_err() {
+            return sess;
+        }
+        let batch = "rename \"" + old_path + "\" \"" + new_path + "\"\n";
+        let r = run_sftp_client(sess.unwrap(), batch, "sftp rename");
+        if r.is_err() {
+            return err("SFTP rename of '" + old_path + "' to '" + new_path + "' failed: " + string(r.unwrap_err()));
+        }
+        return ok(map(
+            "op", "rename", "engine", "sftp", "scheme", scheme,
+            "host", host, "port", port, "from", old_path, "to", new_path,
+            "duration_ms", now_ms() - t0
+        ));
+    }
+
+    // FTP / FTPS via curl QUOTE: RNFR + RNTO against the server root.
+    let cres = resolve_curl(o);
+    if cres.is_err() {
+        return err("FTP rename failed: " + string(cres.unwrap_err()));
+    }
+    let uv = remote_url(scheme, host, port, "/");
+    if uv.is_err() {
+        return uv;
+    }
+    let argv = common_curl_args(o);
+    let aa = auth_args(user, password);
+    for a in aa {
+        argv.push(a);
+    }
+    argv.push("-Q");
+    argv.push("RNFR " + old_path);
+    argv.push("-Q");
+    argv.push("RNTO " + new_path);
+    argv.push(uv.unwrap());
+    let r = run_curl(cres.unwrap(), argv, "FTP rename");
+    if r.is_err() {
+        return err("FTP rename of '" + old_path + "' to '" + new_path + "' failed: " + string(r.unwrap_err()));
+    }
+    return ok(map(
+        "op", "rename", "engine", "curl", "scheme", scheme,
+        "host", host, "port", port, "from", old_path, "to", new_path,
+        "duration_ms", now_ms() - t0
+    ));
+}

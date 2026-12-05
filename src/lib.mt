@@ -19,7 +19,7 @@ import "transport" as tp;
 import "ws" as wsm;
 import "file_transfer" as ftm;
 
-public const VERSION: string = "0.1.0";
+public const VERSION: string = "0.2.0";
 
 // ---------------------------------------------------------------------------
 // Core helpers
@@ -342,6 +342,46 @@ public fn request_cookies(jar: map, method: string, target: string, headers = nu
 }
 
 // ---------------------------------------------------------------------------
+// HTTP/1.1 Server, Binary-Safe Responses & 206 Range Streaming (PKG-NET2)
+// ---------------------------------------------------------------------------
+
+public fn http_status_reason(code: int) -> string {
+    return http.status_reason(code);
+}
+
+public fn http_cors_headers(opts = null) -> map {
+    return http.cors_headers(opts);
+}
+
+public fn http_parse_range_header(range_header: string, total_size: int) {
+    return http.parse_range_header(range_header, total_size);
+}
+
+public fn http_build_response_bytes(status: int, headers = null, body = null, opts = null) {
+    return http.build_response_bytes(status, headers, body, opts);
+}
+
+public fn http_read_server_request(conn: map, opts = null) {
+    return http.read_server_request(conn, opts);
+}
+
+public fn http_write_server_response(conn: map, status: int, headers = null, body = null, opts = null) {
+    return http.write_server_response(conn, status, headers, body, opts);
+}
+
+public fn http_serve_bytes_range(conn: map, data, content_type: string, range_header: string = "", opts = null) {
+    return http.serve_bytes_range(conn, data, content_type, range_header, opts);
+}
+
+public fn http_serve_file_range(conn: map, file_path: string, content_type: string, range_header: string = "", opts = null) {
+    return http.serve_file_range(conn, file_path, content_type, range_header, opts);
+}
+
+public fn http_serve_tcp(host: string, port: int, handler, opts = null) {
+    return http.serve_tcp(host, port, handler, opts);
+}
+
+// ---------------------------------------------------------------------------
 // Auth
 // ---------------------------------------------------------------------------
 
@@ -427,8 +467,11 @@ public fn tp_accept(listener: map, opts: map) { return tp.accept(listener, opts)
 public fn tp_accept_timeout(listener: map, wait_ms: int, opts: map) { return tp.accept_timeout(listener, wait_ms, opts); }
 public fn tp_read(conn: map, max: int, opts: map) { return tp.read(conn, max, opts); }
 public fn tp_read_exact(conn: map, n: int, opts: map) { return tp.read_exact(conn, n, opts); }
+public fn tp_read_exact_buffered(conn: map, n: int, opts: map) { return tp.read_exact_buffered(conn, n, opts); }
 public fn tp_read_line(conn: map, opts: map) { return tp.read_line(conn, opts); }
 public fn tp_read_until(conn: map, delim: string, opts: map) { return tp.read_until(conn, delim, opts); }
+public fn tp_read_until_bytes(conn: map, delim, opts: map) { return tp.read_until_bytes(conn, delim, opts); }
+public fn tp_read_http_request(conn: map, opts: map) { return tp.read_http_request(conn, opts); }
 public fn tp_write(conn: map, data: string, opts: map) { return tp.write(conn, data, opts); }
 public fn tp_write_bytes(conn: map, data, opts: map) { return tp.write_bytes(conn, data, opts); }
 public fn tp_set_timeout(conn: map, ms: int) { return tp.set_timeout(conn, ms); }
@@ -504,3 +547,4 @@ public fn ft_download(target: string, local_path: string, opts = null) { return 
 public fn ft_list_remote(target: string, opts = null) { return ftm.list_remote(target, opts); }
 public fn ft_delete(target: string, opts = null) { return ftm.delete(target, opts); }
 public fn ft_mkdir(target: string, opts = null) { return ftm.mkdir(target, opts); }
+public fn ft_rename(target: string, new_remote: string, opts = null) { return ftm.rename(target, new_remote, opts); }

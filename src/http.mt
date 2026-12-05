@@ -7,8 +7,9 @@
 
 import "core" as core;
 import "url" as urlx;
+import "transport" as tp;
 
-const USER_AGENT: string = "netstack/0.1.0 (+spid3r)";
+const USER_AGENT: string = "netstack/0.2.0 (+spid3r)";
 const MAX_RETRIES: int = 10;
 const MAX_BACKOFF_MS: int = 8000;
 
@@ -847,4 +848,370 @@ fn request_curl(m: string, target: string, headers, body, o: map) {
         "body", text,
         "body_bytes", data
     ), dur, "curl");
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Server, Binary-Safe Responses & 206 Range Streaming (PKG-NET2)
+// ---------------------------------------------------------------------------
+
+/// Standard HTTP reason phrase for server response status lines.
+public fn status_reason(code: int) -> string {
+    let c = int(code);
+    if c == 200 { return "OK"; }
+    if c == 201 { return "Created"; }
+    if c == 202 { return "Accepted"; }
+    if c == 204 { return "No Content"; }
+    if c == 206 { return "Partial Content"; }
+    if c == 301 { return "Moved Permanently"; }
+    if c == 302 { return "Found"; }
+    if c == 304 { return "Not Modified"; }
+    if c == 307 { return "Temporary Redirect"; }
+    if c == 308 { return "Permanent Redirect"; }
+    if c == 400 { return "Bad Request"; }
+    if c == 401 { return "Unauthorized"; }
+    if c == 403 { return "Forbidden"; }
+    if c == 404 { return "Not Found"; }
+    if c == 405 { return "Method Not Allowed"; }
+    if c == 409 { return "Conflict"; }
+    if c == 411 { return "Length Required"; }
+    if c == 413 { return "Payload Too Large"; }
+    if c == 415 { return "Unsupported Media Type"; }
+    if c == 416 { return "Range Not Satisfiable"; }
+    if c == 422 { return "Unprocessable Content"; }
+    if c == 429 { return "Too Many Requests"; }
+    if c == 500 { return "Internal Server Error"; }
+    if c == 501 { return "Not Implemented"; }
+    if c == 502 { return "Bad Gateway"; }
+    if c == 503 { return "Service Unavailable"; }
+    return "OK";
+}
+
+/// Build CORS, Cross-Origin-Resource-Policy (CORP), and Private Network
+/// Access (PNA) headers suitable for local media/file servers & desktop UIs.
+/// opts: origin, methods, allow_headers, expose_headers, corp, pna.
+public fn cors_headers(opts = null) -> map {
+    let o = map();
+    if opts != null and type_of(opts) == "map" {
+        o = opts;
+    }
+    let out = map(
+        "Access-Control-Allow-Origin", core.field(o, "origin", "*"),
+        "Access-Control-Allow-Methods", core.field(o, "methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS"),
+        "Access-Control-Allow-Headers", core.field(o, "allow_headers", "Content-Type, Authorization, Range"),
+        "Access-Control-Expose-Headers", core.field(o, "expose_headers", "Content-Length, Content-Range, Accept-Ranges"),
+        "Cross-Origin-Resource-Policy", core.field(o, "corp", "cross-origin")
+    );
+    if core.bfield(o, "pna", true) {
+        out.set("Access-Control-Allow-Private-Network", "true");
+    }
+    return out;
+}
+
+/// Parse an HTTP `Range: bytes=start-end` header against `total_size`.
+/// Supports `bytes=a-b`, `bytes=a-`, and `bytes=-suffix`.
+/// Returns ok(map{start,end,length,total}) or err(string).
+public fn parse_range_header(range_header: string, total_size: int) {
+    let total = int(total_size);
+    if total <= 0 {
+        return err("416: empty resource");
+    }
+    let raw = string(range_header).trim();
+    if not raw.lower().starts_with("bytes=") {
+        return err("416: unsupported range unit");
+    }
+    let spec = raw.slice(6, len(raw)).trim();
+    if len(spec) == 0 or spec.contains(",") {
+        return err("416: only single byte range is supported");
+    }
+    let dash = spec.index_of("-");
+    if dash < 0 {
+        return err("416: malformed range specifier");
+    }
+    let left = spec.slice(0, dash).trim();
+    let right = spec.slice(dash + 1, len(spec)).trim();
+    let start = 0;
+    let end = total - 1;
+    if len(left) == 0 {
+        // Suffix byte range: bytes=-N
+        if len(right) == 0 {
+            return err("416: empty range specifier");
+        }
+        let suffix = 0;
+        try {
+            suffix = int(right);
+        } catch (_e) {
+            return err("416: invalid suffix length");
+        }
+        if suffix <= 0 {
+            return err("416: suffix length must be positive");
+        }
+        if suffix >= total {
+            start = 0;
+        } else {
+            start = total - suffix;
+        }
+        end = total - 1;
+    } else {
+        try {
+            start = int(left);
+        } catch (_e) {
+            return err("416: invalid range start");
+        }
+        if start < 0 or start >= total {
+            return err("416: range start out of bounds");
+        }
+        if len(right) > 0 {
+            try {
+                end = int(right);
+            } catch (_e) {
+                return err("416: invalid range end");
+            }
+            if end < start {
+                return err("416: range end before start");
+            }
+            if end >= total {
+                end = total - 1;
+            }
+        } else {
+            end = total - 1;
+        }
+    }
+    return ok(map(
+        "start", start,
+        "end", end,
+        "length", (end - start) + 1,
+        "total", total
+    ));
+}
+
+fn _has_header_ci(hdrs: map, want_lower: string) -> bool {
+    for (k, _v) in hdrs {
+        if string(k).lower() == want_lower {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Build a binary-safe HTTP/1.1 response as runtime `bytes`.
+/// Computes `Content-Length` strictly from `len(bytes(body))` (never char
+/// count) and optionally merges CORS/CORP/PNA headers when `opts.cors` is true.
+/// opts: cors (bool), cors_opts (map), keep_alive (bool), head_only (bool),
+///       content_length (int override for HEAD responses).
+public fn build_response_bytes(status: int, headers = null, body = null, opts = null) {
+    let o = map();
+    if opts != null and type_of(opts) == "map" {
+        o = opts;
+    }
+    let body_bytes = bytes();
+    if body != null {
+        if type_of(body) == "bytes" {
+            body_bytes = body;
+        } else {
+            body_bytes = bytes(string(body));
+        }
+    }
+    let head_only = core.bfield(o, "head_only", false);
+    let declared_len = len(body_bytes);
+    if o.has("content_length") {
+        declared_len = int(o["content_length"]);
+    }
+
+    let hdrs = map();
+    if core.bfield(o, "cors", false) {
+        let co = null;
+        if o.has("cors_opts") {
+            co = o["cors_opts"];
+        }
+        let ch = cors_headers(co);
+        for (ck, cv) in ch {
+            hdrs.set(ck, cv);
+        }
+    }
+    if headers != null and type_of(headers) == "map" {
+        for (k, v) in headers {
+            let ks = string(k);
+            let vs = string(v);
+            if ks.contains("\r") or ks.contains("\n") or vs.contains("\r") or vs.contains("\n") {
+                return err("build_response_bytes: header contains CR/LF: " + ks);
+            }
+            hdrs.set(ks, vs);
+        }
+    }
+    if not _has_header_ci(hdrs, "content-type") {
+        hdrs.set("Content-Type", "application/octet-stream");
+    }
+    if not _has_header_ci(hdrs, "connection") {
+        if core.bfield(o, "keep_alive", false) {
+            hdrs.set("Connection", "keep-alive");
+        } else {
+            hdrs.set("Connection", "close");
+        }
+    }
+
+    let lines = list("HTTP/1.1 " + string(int(status)) + " " + status_reason(int(status)));
+    for (hk, hv) in hdrs {
+        if string(hk).lower() != "content-length" {
+            lines.push(string(hk) + ": " + string(hv));
+        }
+    }
+    lines.push("Content-Length: " + string(declared_len));
+    let head_text = join(lines, "\r\n") + "\r\n\r\n";
+    let head_bytes = bytes(head_text);
+    if head_only or len(body_bytes) == 0 {
+        return ok(head_bytes);
+    }
+    return ok(bytes_concat(list(head_bytes, body_bytes)));
+}
+
+/// Read an HTTP/1.1 request from a `transport` TCP connection handle using
+/// the binary-safe runtime request parser (preserves `body_bytes`).
+public fn read_server_request(conn: map, opts = null) {
+    return tp.read_http_request(conn, opts);
+}
+
+/// Write a binary-safe HTTP/1.1 response directly onto a `transport` TCP
+/// connection handle via `tp.write_bytes`.
+public fn write_server_response(conn: map, status: int, headers = null, body = null, opts = null) {
+    let built = build_response_bytes(status, headers, body, opts);
+    if built.is_err() {
+        return built;
+    }
+    let frame = built.unwrap();
+    let w = tp.write_bytes(conn, frame, opts);
+    if w.is_err() {
+        return w;
+    }
+    return ok(map("status", int(status), "bytes", len(frame)));
+}
+
+/// Serve binary or text payload with full RFC 9110 `206 Partial Content`
+/// Range support, `Accept-Ranges: bytes`, exact byte `Content-Length`, and
+/// optional CORS/CORP/PNA headers (`opts.cors`).
+public fn serve_bytes_range(conn: map, data, content_type: string, range_header: string = "", opts = null) {
+    let o = map();
+    if opts != null and type_of(opts) == "map" {
+        o = core.merge(map(), opts);
+    }
+    let raw = bytes();
+    if data != null {
+        if type_of(data) == "bytes" {
+            raw = data;
+        } else {
+            raw = bytes(string(data));
+        }
+    }
+    let total = len(raw);
+    let ctype = string(content_type).trim();
+    if len(ctype) == 0 {
+        ctype = "application/octet-stream";
+    }
+    let hdrs = map(
+        "Content-Type", ctype,
+        "Accept-Ranges", "bytes"
+    );
+    if o.has("headers") and type_of(o["headers"]) == "map" {
+        for (k, v) in o["headers"] {
+            hdrs.set(string(k), string(v));
+        }
+    }
+    let rh = string(range_header).trim();
+    if len(rh) > 0 {
+        let pr = parse_range_header(rh, total);
+        if pr.is_err() {
+            hdrs.set("Content-Range", "bytes */" + string(total));
+            return write_server_response(conn, 416, hdrs, bytes(), o);
+        }
+        let rm = pr.unwrap();
+        let start = int(rm["start"]);
+        let end = int(rm["end"]);
+        let slice_len = int(rm["length"]);
+        hdrs.set("Content-Range", "bytes " + string(start) + "-" + string(end) + "/" + string(total));
+        o.set("content_length", slice_len);
+        let chunk = raw.slice(start, end + 1);
+        return write_server_response(conn, 206, hdrs, chunk, o);
+    }
+    o.set("content_length", total);
+    return write_server_response(conn, 200, hdrs, raw, o);
+}
+
+/// Serve a local file binary-safely with `206 Partial Content` Range support.
+public fn serve_file_range(conn: map, file_path: string, content_type: string, range_header: string = "", opts = null) {
+    let rb = read_bytes(string(file_path));
+    if rb.is_err() {
+        return write_server_response(conn, 404, map("Content-Type", "text/plain; charset=utf-8"), "Not Found", opts);
+    }
+    return serve_bytes_range(conn, rb.unwrap(), content_type, range_header, opts);
+}
+
+/// Concurrent HTTP/1.1 TCP server loop using `tp.listen` + per-connection
+/// `spawn()` workers. Calls `handler(conn, req)` for every accepted request.
+/// opts:
+///   max_requests      (int, 0 = run until listener closed)
+///   accept_timeout_ms (int, default 1000)
+///   timeout_ms        (int, per-connection read/write timeout)
+///   on_listen         (fn(info_map) optional callback once bound)
+public fn serve_tcp(host: string, port: int, handler, opts = null) {
+    let o = map();
+    if opts != null and type_of(opts) == "map" {
+        o = opts;
+    }
+    let lr = tp.listen(host, port, o);
+    if lr.is_err() {
+        return lr;
+    }
+    let listener = lr.unwrap();
+    let linfo = tp.local(listener);
+    let bound_addr = string(listener["local_addr"]);
+    if linfo.is_ok() {
+        bound_addr = string(linfo.unwrap()["addr"]);
+    }
+    if o.has("on_listen") and o["on_listen"] != null {
+        let cb = o["on_listen"];
+        cb(map("addr", bound_addr, "listener", listener));
+    }
+    let max_reqs = core.ifield(o, "max_requests", 0);
+    let wait_ms = core.ifield(o, "accept_timeout_ms", 1000);
+    let served = 0;
+    let workers = list();
+    let running = true;
+    while running {
+        if max_reqs > 0 and served >= max_reqs {
+            break;
+        }
+        let ar = tp.accept_timeout(listener, wait_ms, o);
+        if ar.is_err() {
+            let em = string(ar.unwrap_err());
+            if em.contains("no connection within") {
+                if not tp.is_open(listener) {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        let conn = ar.unwrap();
+        served += 1;
+        let t = spawn(fn() {
+            try {
+                let req_r = read_server_request(conn, o);
+                if req_r.is_ok() {
+                    handler(conn, req_r.unwrap());
+                }
+            } catch (_e) {}
+            try {
+                tp.close(conn);
+            } catch (_e2) {}
+        });
+        workers.push(t);
+    }
+    for w in workers {
+        try {
+            w.join();
+        } catch (_e3) {}
+    }
+    try {
+        tp.close(listener);
+    } catch (_e4) {}
+    return ok(map("addr", bound_addr, "served", served));
 }

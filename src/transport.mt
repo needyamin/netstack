@@ -50,7 +50,7 @@
 
 import "core" as core;
 
-public const VERSION: string = "0.1.0";
+public const VERSION: string = "0.2.0";
 
 /// Default per-handle timeout in ms. Mirrors the runtime's [net]
 /// timeout_ms default; SPID3R_NET_TIMEOUT_MS is only read at process
@@ -194,6 +194,7 @@ fn _tcp_handle(role: string, sock: int, host: string, port: int,
     h.set("timeout_ms", timeout_ms);
     h.set("open", true);
     h.set("rbuf", "");
+    h.set("rbuf_bytes", bytes());
     return h;
 }
 
@@ -448,10 +449,76 @@ public fn read(conn: map, max: int, opts: map) {
     ));
 }
 
-/// Read exactly `n` bytes. opts: timeout_ms.
+fn _bytes_index_of(hay, needle) -> int {
+    let hlen = len(hay);
+    let nlen = len(needle);
+    if nlen == 0 {
+        return 0;
+    }
+    if nlen > hlen {
+        return -1;
+    }
+    let last = hlen - nlen;
+    let i = 0;
+    while i <= last {
+        let matched = true;
+        let j = 0;
+        while j < nlen {
+            if hay.get(i + j) != needle.get(j) {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if matched {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn _bytes_ends_with(buf, needle) -> bool {
+    let blen = len(buf);
+    let nlen = len(needle);
+    if nlen == 0 {
+        return true;
+    }
+    if blen < nlen {
+        return false;
+    }
+    let off = blen - nlen;
+    let j = 0;
+    while j < nlen {
+        if buf.get(off + j) != needle.get(j) {
+            return false;
+        }
+        j += 1;
+    }
+    return true;
+}
+
+fn _ensure_rbuf_bytes(conn: map) {
+    let buf = bytes();
+    if conn.has("rbuf_bytes") and conn["rbuf_bytes"] != null {
+        buf = conn["rbuf_bytes"];
+    }
+    if conn.has("rbuf") {
+        let legacy = string(conn["rbuf"]);
+        if len(legacy) > 0 {
+            buf = bytes_concat(list(buf, bytes(legacy)));
+            conn.set("rbuf", "");
+        }
+    }
+    conn.set("rbuf_bytes", buf);
+    return buf;
+}
+
+/// Read exactly `n` bytes, draining any bytes already buffered in the
+/// handle (`rbuf_bytes`) before reading the remainder from the socket.
+/// opts: timeout_ms.
 /// Returns ok(map{data,n,elapsed_ms}) where data is runtime bytes
-/// (binary-safe; use bytes_to_string() / base64_encode() / hex_encode()
-/// to inspect).
+/// (binary-safe; never decodes through lossy UTF-8).
 public fn read_exact(conn: map, n: int, opts: map) {
     let g = _open_check(conn, "read_exact");
     if g.is_err() {
@@ -466,18 +533,52 @@ public fn read_exact(conn: map, n: int, opts: map) {
     }
     let timeout_ms = resolve_timeout(opts, int(conn["timeout_ms"]));
     let t0 = now_ms();
+    if count == 0 {
+        return ok(map(
+            "data", bytes(),
+            "n", 0,
+            "elapsed_ms", core.ms_since(t0)
+        ));
+    }
+    let buffered = _ensure_rbuf_bytes(conn);
+    let have = len(buffered);
+    if have >= count {
+        let out = buffered.slice(0, count);
+        conn.set("rbuf_bytes", buffered.slice(count, have));
+        return ok(map(
+            "data", out,
+            "n", len(out),
+            "elapsed_ms", core.ms_since(t0)
+        ));
+    }
+    let prefix = bytes();
+    if have > 0 {
+        prefix = buffered;
+        conn.set("rbuf_bytes", bytes());
+    }
+    let need = count - have;
     try {
         tcp_set_timeout(int(conn["sock"]), timeout_ms);
     } catch (_e) {}
-    let data = null;
+    let tail = null;
     try {
-        let res = tcp_read_exact(int(conn["sock"]), count);
+        let res = tcp_read_exact(int(conn["sock"]), need);
         if res.is_err() {
+            if have > 0 {
+                conn.set("rbuf_bytes", prefix);
+            }
             return err("read_exact: " + string(res.unwrap_err()));
         }
-        data = res.unwrap();
+        tail = res.unwrap();
     } catch (e) {
+        if have > 0 {
+            conn.set("rbuf_bytes", prefix);
+        }
         return err("read_exact: " + string(e));
+    }
+    let data = tail;
+    if have > 0 {
+        data = bytes_concat(list(prefix, tail));
     }
     return ok(map(
         "data", data,
@@ -486,17 +587,102 @@ public fn read_exact(conn: map, n: int, opts: map) {
     ));
 }
 
-/// Read a newline-terminated line (the \n is stripped). Leftover bytes
-/// are buffered inside the handle, so successive calls are safe.
+/// Alias for binary-safe buffered exact-length byte reads.
+public fn read_exact_buffered(conn: map, n: int, opts: map) {
+    return read_exact(conn, n, opts);
+}
+
+/// Binary-safe delimited read (BUG-40 fix): reads raw bytes until `delim`
+/// (string or bytes) appears, returning ok(bytes) with `delim` stripped.
+/// Reads 1 byte at a time after draining `rbuf_bytes` so it NEVER over-reads
+/// past `delim` into a following binary payload and NEVER decodes through
+/// lossy UTF-8. opts: timeout_ms, max_bytes.
+public fn read_until_bytes(conn: map, delim, opts: map) {
+    let g = _open_check(conn, "read_until_bytes");
+    if g.is_err() {
+        return g;
+    }
+    if not _is_tcp(conn) {
+        return err("read_until_bytes: expected a tcp handle");
+    }
+    let dbytes = bytes(delim);
+    let dlen = len(dbytes);
+    if dlen == 0 {
+        return err("read_until_bytes: delimiter must not be empty");
+    }
+    let timeout_ms = resolve_timeout(opts, int(conn["timeout_ms"]));
+    let max_buf = resolve_max(opts, MAX_BUFFER_BYTES);
+    let deadline = now_ms() + timeout_ms;
+    let buf = _ensure_rbuf_bytes(conn);
+    conn.set("rbuf_bytes", bytes());
+
+    // First check if delimiter is already present in buffered bytes.
+    let existing_pos = _bytes_index_of(buf, dbytes);
+    if existing_pos >= 0 {
+        let out = buf.slice(0, existing_pos);
+        conn.set("rbuf_bytes", buf.slice(existing_pos + dlen, len(buf)));
+        return ok(out);
+    }
+
+    let spinning = true;
+    while spinning {
+        if len(buf) > max_buf {
+            conn.set("rbuf_bytes", buf);
+            return err("read_until_bytes: buffer exceeded " + string(max_buf)
+                       + " bytes without delimiter");
+        }
+        if now_ms() >= deadline {
+            conn.set("rbuf_bytes", buf);
+            return err("read_until_bytes: timeout after " + string(timeout_ms) + "ms");
+        }
+        let remaining = deadline - now_ms();
+        if remaining < 1 {
+            remaining = 1;
+        }
+        try {
+            tcp_set_timeout(int(conn["sock"]), remaining);
+        } catch (_e) {}
+        let one = null;
+        try {
+            let res = tcp_read_exact(int(conn["sock"]), 1);
+            if res.is_err() {
+                let e = string(res.unwrap_err());
+                conn.set("rbuf_bytes", buf);
+                if e.contains("timed out") {
+                    return err("read_until_bytes: timeout after " + string(timeout_ms) + "ms");
+                }
+                return err("read_until_bytes: " + e);
+            }
+            one = res.unwrap();
+        } catch (e2) {
+            conn.set("rbuf_bytes", buf);
+            return err("read_until_bytes: " + string(e2));
+        }
+        if len(one) == 0 {
+            if len(buf) > 0 {
+                return ok(buf);
+            }
+            return err("read_until_bytes: connection closed by peer");
+        }
+        buf.push(one.get(0));
+        if _bytes_ends_with(buf, dbytes) {
+            return ok(buf.slice(0, len(buf) - dlen));
+        }
+    }
+    return err("read_until_bytes: unreachable");
+}
+
+/// Read a newline-terminated line (the \n is stripped). Binary-safe: does
+/// not over-read past the delimiter into subsequent binary body bytes.
 /// opts: timeout_ms (overall), max_bytes (buffer cap).
-/// Returns ok(string). On EOF with buffered data the remainder is
-/// returned as the final unterminated line.
 public fn read_line(conn: map, opts: map) {
     return read_until(conn, "\n", opts);
 }
 
-/// Read until `delim` appears (delim stripped). Buffered per handle via
-/// the handle's "rbuf", so interleaving with read() is not supported.
+/// Read until `delim` appears (delim stripped) and decode the segment as
+/// UTF-8 text. Uses binary-safe `read_until_bytes` underneath so any raw
+/// binary payload following `delim` on the socket is never corrupted by
+/// lossy UTF-8 decoding (fixes BUG-40).
 /// opts: timeout_ms, max_bytes.
 /// Returns ok(string) or err(string).
 public fn read_until(conn: map, delim: string, opts: map) {
@@ -511,61 +697,41 @@ public fn read_until(conn: map, delim: string, opts: map) {
     if len(d) == 0 {
         return err("read_until: delimiter must not be empty");
     }
-    let timeout_ms = resolve_timeout(opts, int(conn["timeout_ms"]));
-    let max_buf = resolve_max(opts, MAX_BUFFER_BYTES);
-    let deadline = now_ms() + timeout_ms;
-    let buf = string(conn["rbuf"]);
-    conn.set("rbuf", "");
-    let spinning = true;
-    while spinning {
-        if buf.contains(d) {
-            let parts = buf.split(d);
-            let line = string(parts[0]);
-            conn.set("rbuf", join(parts.slice(1, len(parts)), d));
-            return ok(line);
+    let res = read_until_bytes(conn, d, opts);
+    if res.is_err() {
+        let msg = string(res.unwrap_err());
+        if msg.starts_with("read_until_bytes: ") {
+            return err("read_until: " + msg.slice(18, len(msg)));
         }
-        if len(buf) > max_buf {
-            conn.set("rbuf", buf);
-            return err("read_until: buffer exceeded " + string(max_buf)
-                       + " bytes without delimiter");
-        }
-        if now_ms() >= deadline {
-            conn.set("rbuf", buf);
-            return err("read_until: timeout after " + string(timeout_ms) + "ms");
-        }
-        let remaining = deadline - now_ms();
-        if remaining < 1 {
-            remaining = 1;
-        }
-        try {
-            tcp_set_timeout(int(conn["sock"]), remaining);
-        } catch (_e) {}
-        let chunk = "";
-        try {
-            let res = tcp_read(int(conn["sock"]), DEFAULT_MAX_READ);
-            if res.is_err() {
-                let e = string(res.unwrap_err());
-                conn.set("rbuf", buf);
-                if e.contains("timed out") {
-                    return err("read_until: timeout after " + string(timeout_ms) + "ms");
-                }
-                return err("read_until: " + e);
-            }
-            chunk = string(res.unwrap());
-        } catch (e2) {
-            conn.set("rbuf", buf);
-            return err("read_until: " + string(e2));
-        }
-        if len(chunk) == 0 {
-            // EOF: return buffered remainder as the final unterminated line
-            if len(buf) > 0 {
-                return ok(buf);
-            }
-            return err("read_until: connection closed by peer");
-        }
-        buf = buf + chunk;
+        return err("read_until: " + msg);
     }
-    return err("read_until: unreachable");
+    return ok(bytes_to_string(res.unwrap()));
+}
+
+/// Read a full HTTP/1.1 request using the runtime's binary-safe parser
+/// (`http_read_request`). Returns ok(map{method,path,query,raw_query,
+/// version,headers,body,body_bytes,remote,pipelined}) or err(string).
+public fn read_http_request(conn: map, opts: map) {
+    let g = _open_check(conn, "read_http_request");
+    if g.is_err() {
+        return g;
+    }
+    if not _is_tcp(conn) {
+        return err("read_http_request: expected a tcp handle");
+    }
+    let timeout_ms = resolve_timeout(opts, int(conn["timeout_ms"]));
+    try {
+        tcp_set_timeout(int(conn["sock"]), timeout_ms);
+    } catch (_e) {}
+    try {
+        let res = http_read_request(int(conn["sock"]));
+        if res.is_err() {
+            return err("read_http_request: " + string(res.unwrap_err()));
+        }
+        return ok(res.unwrap());
+    } catch (e) {
+        return err("read_http_request: " + string(e));
+    }
 }
 
 /// Write text data. opts: timeout_ms.
